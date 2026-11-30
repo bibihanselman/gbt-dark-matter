@@ -32,42 +32,51 @@ def _get_nan_slice_endpoints(arr):
             ends[-1] -= 1
     return list(zip(starts, ends))
 
+c = 299792
+v_virial = 250 # km/s
+v_earth = 225 # km/s
+dm_profile = 'nfw'
+
 class WhackAMole:
     '''
     Class for analyzing candidate dark matter signals.
     '''
 
-    c = 299792
-    v_virial = 250 # km/s
-    v_earth = 225 # km/s
-    dm_profile = 'nfw'
-
     def __init__(self, config, window_size=6, bank=0, is_decay=True, save=False):
         plt.rcParams.update({'font.size': 14, 'axes.labelsize': 14})
 
         self.freqs = config['freqs']
-        self.uninj_norm_spectra = config['uninj_norm_spectra']
-        self.uninj_spectra = config['uninj_spectra']
+        uninj_norm_spectra = config['uninj_norm_spectra']
+        uninj_spectra = config['uninj_spectra']
         self.template_spectra = config['template_spectra']
 
         self.freq_diff = self.freqs[1] - self.freqs[0]
         num = 3 if is_decay else 6
         self.factor = v_earth / c + (v_virial / (c*np.sqrt(num)) * 3) * (1 + v_earth / c)
-        self.template_xs = np.linspace(1-3*factor, 1+3*factor, 500)
+        self.template_xs = np.linspace(1-3*self.factor, 1+3*self.factor, 500)
+
+        blanking_ranges = config['blanking_ranges']
+        condition = np.any(
+            [
+                (self.freqs > blank[0]) & (self.freqs < blank[1])
+                for blank in blanking_ranges
+            ],
+            axis=0
+        )
+        self.uninj_spectra = np.where(condition, np.nan, uninj_spectra)
+        self.uninj_norm_spectra = np.where(condition, np.nan, uninj_norm_spectra)
 
         self.state_dopp = config['state_dopp']
         self.state_int = config['state_int']
         
         self.info = config['info']
-        self.time_mask = info['epoch'].apply(lambda x: int(x[4:6]) < 23).to_numpy() if bank >= 6 else None
+        self.time_mask = self.info['epoch'].apply(lambda x: int(x[4:6]) < 23).to_numpy() if bank >= 6 else None
 
         self.asymmetry_int = self.build_asymmetry(self.uninj_norm_spectra, self.state_int, self.info['phi'] < 90)
         self.template_int = self.build_asymmetry(self.template_spectra, self.state_int, self.info['phi'] < 90)
 
         self.asymmetry_dopp = self.build_asymmetry(self.uninj_norm_spectra, self.state_dopp, self.info['theta'] < 90)
         self.template_dopp = self.build_asymmetry(self.template_spectra, self.state_dopp, self.info['theta'] < 90)
-
-        self.blanking_ranges = config['blanking_ranges']
 
         self.window_size = window_size
         self.save = save
@@ -98,18 +107,22 @@ class WhackAMole:
 
     def correlate_asymmetry(self, spectrum, template):
         def get_a(target, template):
-            target = np.nan_to_num(target)
-            return np.dot(target, template) / (np.dot(template, template) + 1e-12)
+            target_num = np.nan_to_num(target, copy=True)
+            return np.dot(target_num, template) / (np.dot(template, template) + 1e-12)
         
         a_vals = np.zeros_like(spectrum)
 
         for i, freq in enumerate(self.freqs):
+            if np.isnan(spectrum[i]):
+                a_vals[i] = np.nan
+                continue
+
             half_width_bin = float((3 * self.factor * freq) // self.freq_diff)
             new_xs = np.arange(-half_width_bin, half_width_bin+1) * self.freq_diff + freq
             stretched = np.interp(new_xs, freq * self.template_xs, template)
 
-            lower = (len(template) - 1) // 2
-            upper = (len(template) + 1) // 2
+            lower = (len(stretched) - 1) // 2
+            upper = (len(stretched) + 1) // 2
             
             if i < lower:
                 x = lower - i
@@ -141,10 +154,10 @@ class WhackAMole:
             stds = np.zeros_like(uninj)
 
             for i, freq in enumerate(self.freqs):
-                half_width_bin = (self.window_size * self.factor * freq) // self.freq_diff
+                half_width_bin = int((self.window_size * self.factor * freq) // self.freq_diff)
                 if i < half_width_bin:
                     window = uninj[:i+half_width_bin+1]
-                elif i >= len(self.freqs) - half_width:
+                elif i >= len(self.freqs) - half_width_bin:
                     window = uninj[i-half_width_bin:]
                 else:
                     window = uninj[i-half_width_bin:i+half_width_bin+1]
@@ -174,8 +187,9 @@ class WhackAMole:
             fig = Figure()
         ax = fig.subplots()
         
+        min_pval = np.nanmin(pvals)
         i = 0
-        while .5*math.erfc((i+1)/np.sqrt(2)) > min(pvals):
+        while .5*math.erfc((i+1)/np.sqrt(2)) > min_pval:
             label = r'$n\sigma$' if not i else None
             ax.axhline(.5*math.erfc((i+1)/np.sqrt(2)), c='red', ls='--', lw=0.5, label=label)
             i += 1
@@ -192,10 +206,11 @@ class WhackAMole:
             ax.set_xlim(freq-100, freq+100)
             ax.axvspan(freq-3, freq+3, color='gray', alpha=0.3, linewidth=0.5)
 
-        for start, end in _get_nan_slice_endpoints(pvals):
+        slice_endpoints = _get_nan_slice_endpoints(pvals)
+        print(slice_endpoints)
+        for start, end in slice_endpoints:
             ax.axvspan(xs[start], xs[end], color='red', alpha=0.3, linewidth=0)
 
-        min_pval = np.nanmin(pvals)
         print(min_pval)
         if min_pval != 0.0:
             ax.set_ylim(10 ** (math.floor(np.log10(min_pval))), 1)
@@ -418,12 +433,15 @@ class WhackAMole:
             idx = np.argmin(np.abs(freq - self.freqs))
             self.asymmetry_dopp[idx-width:idx+width+1] = np.nan
             self.asymmetry_int[idx-width:idx+width+1] = np.nan
-    
+                
     def run(self, save_path=None):
         '''
         Perform the entire whack-a-mole procedure;
         i.e., identify, plot and eliminate p-value hits until none are left.
         '''
+
+        np.set_printoptions(threshold=np.inf)
+        
         if save_path is None:
             save_path = 'whack_a_mole_results.pdf'
         pdf = PdfPages(save_path)
@@ -443,7 +461,7 @@ class WhackAMole:
 
             for freq in freqs:
                 fig = self._report(freq)
-                pdf.savefig(fig)
+                pdf.savefig(fig, bbox_inches='tight')
                 plt.close(fig)
                 
             self.exclude(freqs)

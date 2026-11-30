@@ -7,6 +7,7 @@ Date: 13 November 2026
 import numpy as np
 import pandas as pd
 import os
+import math
 import multiprocessing as mp
 import warnings
 warnings.filterwarnings("ignore")
@@ -14,7 +15,7 @@ from functools import partial
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import datetime
-from dateutil.relativedelta import relativedelta
+import time
 import itertools
 from scipy.interpolate import interp1d, make_interp_spline
 import logging
@@ -23,11 +24,12 @@ from numba import njit, prange, set_num_threads
 import matplotlib.colors as mcolors
 from numba import jit, njit, prange, set_num_threads
 from numba_progress import ProgressBar
-from scipy.stats import combine_pvalues
+from scipy.stats import combine_pvalues, chi2
 from itertools import chain
 import argparse
 import yaml
 from scipy.integrate import quad
+from matplotlib.backends.backend_pdf import PdfPages
 
 from whack_a_mole import WhackAMole
 
@@ -45,7 +47,6 @@ R_s = 7.9 # distance from the center of galaxy to the sun
 # Parameters for Navarro-Frenk-White
 rho_c_nfw = 1.4e7
 r_c_nfw = 16.1
-
 
 def r_prime(r, b, l):
     # find the coordinate-transformed radius
@@ -65,22 +66,19 @@ def integrate(func, target_b_deg, target_l_deg, annihilation=False):
 decay_amp = integrate(nfw, 90, 90)[0]
 ann_amp = integrate(nfw, 90, 90, annihilation=True)[0]
 
-decay_std = v_virial / (c*np.sqrt(3))
-ann_std = v_virial / (c*np.sqrt(6))
-
 def inject_template(xs, targ, info, is_decay=True):
     amp_ratio = decay_amp if is_decay else ann_amp
     col_name = 'nfw' if is_decay else 'nfw_sq'
-    std = decay_std if is_decay else ann_std
+    std = v_virial / (c*np.sqrt(3)) if is_decay else v_virial / (c*np.sqrt(6))
 
     bank_info = info.set_index('time')
 
     theta = bank_info.loc[targ[:-4], 'theta']
     radians_from_v_earth = np.radians(theta)
     shift_factor = v_earth / c * np.cos(radians_from_v_earth)
-    sig_loc = shift_factor
+    sig_loc = 1 + shift_factor
     integral = bank_info.loc[targ[:-4], col_name]
-    sig_amp =  integral / amp_ratio * 1e-2 * (1 + shift_factor)
+    sig_amp = integral / amp_ratio * 1e-2 * (1 + shift_factor)
     sig_std = std * (1 + shift_factor)
     spec = 1 + sig_amp*np.exp(-(xs - sig_loc)**2 / (2*sig_std**2))
 
@@ -89,18 +87,24 @@ def inject_template(xs, targ, info, is_decay=True):
 
 ##### INJECTION #####
 
+def get_shift_factor(theta, v_earth):
+    beta = v_earth / c
+    radians_from_v_earth = np.radians(theta)
+    return 1 + beta*np.cos(radians_from_v_earth)
+
 def inject_calibrated(
+    data,
     name,
     sig_locs,
     info,
-    data_dir=None,
-    save_dir=None,
+    # data_dir=None,
+    # save_dir=None,
     sefd=None,
     signal_sizes=1e-28,
     is_decay=True,
 ):
     '''General routine for signal injection.'''
-    freq, spec = np.load(os.path.join(data_dir, name))
+    freq, spec = data
     
     targ_info = info.set_index('time')
     
@@ -145,9 +149,9 @@ def inject_calibrated(
     
     # Save/return the injected spectrum
     injected = np.array([freq, spec])
-    if save_dir:
-        os.makedirs(save_dir, exist_ok=True)
-        np.save(os.path.join(save_dir, name), injected)
+    # if save_dir:
+    #     os.makedirs(save_dir, exist_ok=True)
+    #     np.save(os.path.join(save_dir, name), injected)
     return injected
 
 ##### NORMALIZATION #####
@@ -205,8 +209,7 @@ def normalize_weighted_numba(data, a=0.1, b=1, exterior=3, order=5, is_decay=Tru
             ys[i+1] = np.nan
             ys[i+14] = np.nan
         
-    new_xs = np.zeros(xs_trimmed.shape[0])
-    normalized_spectrum = np.zeros(xs_trimmed.shape[0])
+    normalized_spectrum = np.zeros(xs.shape[0])
     
     def get_sigma(center):
         if is_decay:
@@ -248,10 +251,10 @@ def normalize_weighted_numba(data, a=0.1, b=1, exterior=3, order=5, is_decay=Tru
         unweighted = eval_polynomial(unweighted_p, 0) #np.poly1d(unweighted_params)
         weighted = eval_polynomial(weighted_p, 0) #np.poly1d(weighted_params)
 
-        normalized_spectrum[j] = unweighted/weighted
+        normalized_spectrum[i] = unweighted/weighted
         
-    normalized = np.zeros((2, new_xs.shape[0]))
-    normalized[0] = new_xs
+    normalized = np.zeros((2, xs.shape[0]))
+    normalized[0] = xs
     normalized[1] = normalized_spectrum
 
     return normalized
@@ -262,13 +265,13 @@ def normalize_all_spectra(spectra, progress=None, b=1, exterior=3, is_decay=True
     for i in prange(norm_spectra.shape[0]):
         norm = normalize_weighted_numba(spectra[i], b=b, exterior=exterior, is_decay=is_decay, template=template)
         norm_spectra[i] = norm[1]
-        if progress:
+        if progress is not None:
             progress.update(1)
     return norm_spectra
 
 ##### QUALITY CUT #####
 
-@njit(nogil=True)
+@njit(nogil=True, parallel=True)
 def quality_cut(freqs, spectra, progress=None, freq_diff=1500/8192, rho=0.1):
     mads = np.empty_like(spectra)
 
@@ -281,7 +284,7 @@ def quality_cut(freqs, spectra, progress=None, freq_diff=1500/8192, rho=0.1):
                 devs[k] = np.abs(window[k]-1)
             mads[i, j] = np.nanmedian(devs)
         
-        if progress:
+        if progress is not None:
             progress.update(1)
     
     quantiles = np.empty_like(mads)
@@ -294,7 +297,6 @@ def quality_cut(freqs, spectra, progress=None, freq_diff=1500/8192, rho=0.1):
 
 ##### ASYMMETRIES AND P-VALUES #####
 
-@njit(cache=True)
 def build_asymmetry(specs, state, mask, time_mask=None):
     '''Form asymmetry from a given state.'''
 
@@ -315,20 +317,23 @@ def build_asymmetry(specs, state, mask, time_mask=None):
     return asymmetry
 
 def correlate_asymmetry(xs, template_xs, spectrum, template):
-
     def get_a(target, template):
-        target = np.nan_to_num(target)
-        return np.dot(target, template) / (np.dot(template, template) + 1e-12)
+        target_num = np.nan_to_num(target, copy=True)
+        return np.dot(target_num, template) / (np.dot(template, template) + 1e-12)
     
     a_vals = np.zeros_like(spectrum)
 
     for i, freq in enumerate(xs):
+        if np.isnan(spectrum[i]):
+            a_vals[i] = np.nan
+            continue
+
         half_width_bin = float((3 * factor * freq) // freq_diff)
         new_xs = np.arange(-half_width_bin, half_width_bin+1) * freq_diff + freq
         stretched = np.interp(new_xs, freq * template_xs, template)
 
-        lower = (len(template) - 1) // 2
-        upper = (len(template) + 1) // 2
+        lower = (len(stretched) - 1) // 2
+        upper = (len(stretched) + 1) // 2
         
         if i < lower:
             x = lower - i
@@ -350,10 +355,10 @@ def get_pval_spectrum(xs, inj, uninj):
     stds = np.zeros_like(uninj)
 
     for i, freq in enumerate(xs):
-        half_width_bin = (6 * factor * freq) // freq_diff
+        half_width_bin = int((6 * factor * freq) // freq_diff)
         if i < half_width_bin:
             window = uninj[:i+half_width_bin+1]
-        elif i >= len(xs) - half_width:
+        elif i >= len(xs) - half_width_bin:
             window = uninj[i-half_width_bin:]
         else:
             window = uninj[i-half_width_bin:i+half_width_bin+1]
@@ -378,17 +383,18 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
         if os.path.exists(path_post):
             sefd_post = np.load(path_post)[1]
 
-    for i, targ in enumerate(targs):
+    for i, data in enumerate(uninj_spectra):
         if bank < 6:
             sefd = sefd_all
         else:
             sefd = sefd_pre if time_mask[i] else sefd_post
         
         inj_spectra[i] = inject_calibrated(
-            targ,
+            data,
+            targs[i],
             freqs,
             bank_info,
-            data_dir=bank_dir,
+            # data_dir=bank_dir,
             sefd=sefd,
             signal_sizes=signal_sizes, 
             is_decay=is_decay
@@ -396,6 +402,12 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
 
     # Normalization
     inj_norm_spectra = normalize_all_spectra(inj_spectra, b=b, exterior=exterior, is_decay=is_decay)
+
+    # Quality cut
+    inj_norm_spectra = quality_cut(xs, inj_norm_spectra)
+
+    # Blanking ranges
+    inj_norm_spectra = np.where(condition, np.nan, inj_norm_spectra)
     
     # Build asymmetries
     asymmetry_uninj_int = build_asymmetry(uninj_norm_spectra, state_int, int_mask, time_mask=time_mask)
@@ -418,8 +430,7 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
 
     def get_pval(freq):
         idx = np.argmin(np.abs(freq - xs))
-        pvals_comb_filt = np.where(pvals_comb == 0, np.nan, pvals_comb)
-        pval = np.nanmin(pvals_comb_filt[idx-20:idx+20])
+        pval = np.min(pvals_comb[idx-20:idx+20])
         return pval
     
     pvals = np.array(list(map(get_pval, freqs)))
@@ -454,7 +465,8 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
     # p value plot
     for ax, pvals_cont, title in zip(axs_pvals.flat, pvals_list, titles):        
         i = 0
-        while .5*math.erfc((i+1)/np.sqrt(2)) > min(pvals_cont):
+        min_pval = np.nanmin(pvals_cont)
+        while .5*math.erfc((i+1)/np.sqrt(2)) > min_pval:
             label = '$n\sigma$' if not i else None
             ax.axhline(.5*math.erfc((i+1)/np.sqrt(2)), c='red', ls='--', lw=0.5, label=label)
             i += 1
@@ -462,7 +474,7 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
             ax.axvspan(freq-3, freq+3, color='gray', alpha=0.3, linewidth=0.5)
         ax.plot(xs, pvals_cont, c='k')
         ax.set_yscale('log')
-        ax.set_ylim(min(pvals_cont), 1)
+        ax.set_ylim(min_pval, 1)
         ax.set_title(title)
         ax.legend()
     
@@ -500,8 +512,10 @@ def get_limit(xs, ys):
     xs_above = xs[ys < three_sigma]
     xs_below = xs[ys > three_sigma]
     if not (xs_above.size and xs_below.size):
+        # Flag as unbounded - set limit to nan
+        return np.nan
         # Pick the value closest to the 3-sigma crossing
-        return xs[np.argmin(np.abs(ys - three_sigma))]
+        # return xs[np.argmin(np.abs(ys - three_sigma))]
     above = np.where(xs == np.min(xs_above))[0][0]
     below = np.where(xs == np.max(xs_below))[0][0]
     # Linear interpolation
@@ -518,12 +532,44 @@ def get_f(nu):
     f_bkg = 1 / (np.exp(x_bkg) - 1)
     return f_cmb + f_bkg
 
+def plot_freq_pvals(freq, limit, analysis_dir):
+    signal_sizes, pvals = np.load(os.path.join(analysis_dir, f'{freq}_pvals.npy'))
+    chis = chi2.ppf([1 - pval for pval in pvals], 4)
+
+    fig, ax = plt.subplots(figsize=(8,5))
+
+    cmap = plt.get_cmap('viridis')
+    colors = cmap(np.linspace(0, 1, len(signal_sizes)))
+    for i in range(len(signal_sizes)):
+        ax.scatter(signal_sizes[i], chis[i], marker='x', color=colors[i], s=100)
+
+    # Plot limit
+    ax.scatter(limit, three_sigma_chi, marker='*', color='k', s=100, label='limit')
+
+    bounds = np.arange(len(signal_sizes)+1)
+    norm = mcolors.BoundaryNorm(bounds, cmap.N)
+    discrete_cmap = mcolors.ListedColormap(colors)
+    cbar = fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=mpl.colormaps['viridis']), ax=ax) # Ticks in the middle of intervals
+    cbar.set_label('Iteration', fontsize=18)
+    cbar.set_ticks(bounds[:-1]+0.5)
+    cbar.set_ticklabels(bounds[:-1])
+
+    ax.axhline(three_sigma_chi, c='red', ls='--')
+    ax.set_xlabel('$\lambda$ [s$^{-1}$]', fontsize=18)
+    ax.set_ylabel(r'$\chi ^2$', fontsize=18)
+    ax.set_title(rf'$\nu$ = {int(freq)} MHz; $\lambda$ = {limit:.3g}', fontsize=18)
+    ax.legend(loc='upper left')
+
+    return fig
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('config', help='path to config file')
     args = parser.parse_args()
     
     plt.rcParams.update({'font.size': 14, 'axes.labelsize': 14})
+
+    np.set_printoptions(threshold=np.inf)
 
     config_dir = args.config
     with open(config_dir, "r") as f:
@@ -547,6 +593,7 @@ if __name__ == '__main__':
     banks = sorted([int(bank) for bank in os.listdir(data_dir)])
 
     three_sigma = .5*math.erfc(3/np.sqrt(2))
+    three_sigma_chi = chi2.ppf(1 - three_sigma, 4)
 
     blanking_ranges = [
         [
@@ -585,10 +632,11 @@ if __name__ == '__main__':
         
         # Load in template spectra
         bank_dir = os.path.join(data_dir, str(bank))
-        bank_info = info[info['source'].apply(lambda l: l + '.npy').isin(os.listdir(bank_dir))]
+        bank_info = info[info['time'].apply(lambda l: l + '.npy').isin(os.listdir(bank_dir))]
         
         # Load in xs
         xs = np.load(os.path.join(bank_dir, os.listdir(bank_dir)[0]))[0]
+        freq_diff = xs[1] - xs[0]
 
         # Optimized states
         state_int_all = np.load(os.path.join(state_dir, case, str(bank), 'intensity/best_state.npy'))
@@ -596,15 +644,18 @@ if __name__ == '__main__':
         # Exclude the spectra appearing in neither state, and prepare states/masks for asymmetry formation
         state_mask = (state_int_all == 1) | (state_dopp_all == 1)
         bank_info = bank_info[state_mask]
-        targs = bank_info['source'].apply(lambda l: l + '.npy')
+        targs = bank_info['time'].apply(lambda l: l + '.npy').tolist()
         state_int, state_dopp = state_int_all[state_mask], state_dopp_all[state_mask]
         int_mask = (bank_info['phi'] < 90).to_numpy()
         dopp_mask = (bank_info['theta'] < 90).to_numpy()
         time_mask = bank_info['epoch'].apply(lambda x: int(x[4:6]) < 23).to_numpy() if bank >= 6 else None
 
-        # Normalize uninjected spectra
+        # Load uninjected spectra
         uninj_spectra = np.array([np.load(os.path.join(bank_dir, targ)) for targ in targs])
+        uninj_spectra_save = uninj_spectra[:, 1, :]
+        np.save(os.path.join(root_bank_dir, 'uninj_spectra.npy'), uninj_spectra_save)
 
+        # Normalize uninjected spectra        
         band_idx = max([i for i, start_bank in enumerate(start_banks) if start_bank <= bank])
         condition = np.any(
             [
@@ -622,7 +673,7 @@ if __name__ == '__main__':
             
             # Normalize
             with ProgressBar(total=len(targs)) as progress:
-                uninj_norm_spectra = normalize_all_spectra(uninj_spectra, progress=progress, b=1, exterior=3)
+                uninj_norm_spectra = normalize_all_spectra(uninj_spectra, progress=progress, b=1, exterior=3, is_decay=is_decay)
             
             # Quality cut
             with ProgressBar(total=len(targs)) as progress:
@@ -641,10 +692,10 @@ if __name__ == '__main__':
             template_spectra = np.load(os.path.join(root_bank_dir, 'template_spectra.npy'))
         else:
             # Injections
-            inj_spectra = np.array([inject_template(xs, targ, bank_info) for targ in targs])
+            inj_spectra = np.array([inject_template(template_xs, targ, bank_info, is_decay=is_decay) for targ in targs])
             print('Normalizing templates')
-            with ProgressBar(total=len(files)) as progress:
-                template_spectra = normalize_all_spectra(inj_spectra, progress, b=1, exterior=3, is_decay=is_decay)
+            with ProgressBar(total=len(targs)) as progress:
+                template_spectra = normalize_all_spectra(inj_spectra, progress, b=1, exterior=3, is_decay=is_decay, template=True)
             np.save(os.path.join(root_bank_dir, 'template_spectra.npy'), template_spectra)
                 
         # Uninjected p-values
@@ -657,7 +708,7 @@ if __name__ == '__main__':
         template_dopp = build_asymmetry(template_spectra, state_dopp, dopp_mask, time_mask=time_mask)
 
         corr_uninj_int = correlate_asymmetry(xs, template_xs, asymmetry_uninj_int, template_int)
-        corr_uninj_dopp = correlate_asymmetry(xs, template_xs, asymmetry_uninj_dopp, template_smooth_dopp)
+        corr_uninj_dopp = correlate_asymmetry(xs, template_xs, asymmetry_uninj_dopp, template_dopp)
 
         pvals_int = get_pval_spectrum(xs, corr_uninj_int, corr_uninj_int)
         pvals_dopp = get_pval_spectrum(xs, corr_uninj_dopp, corr_uninj_dopp)
@@ -768,8 +819,31 @@ if __name__ == '__main__':
             axis=1
         )
         sort_indices = np.argsort(limits_all[0])
-        limits_all = limits_all[:, sort_indices]
+        lim_freqs, lims = limits_all[:, sort_indices]
+        nans = np.isnan(lims)
+        lims[nans] = np.interp(lim_freqs[nans], lim_freqs[~nans], lims[~nans])
+        limits_all = np.array([lim_freqs, lims])
         np.save(os.path.join(root_bank_dir, 'limits.npy'), limits_all)
+
+        # Limits pdf
+        cond = np.any(
+            [
+                (limits_all[0] > blank[0]) & (limits_all[0] < blank[1])
+                for blank in blanking_ranges[band_idx]
+            ],
+            axis=0
+        )
+
+        limits_filt = limits_all[:, ~cond]
+        
+        pdf = PdfPages(os.path.join(root_bank_dir, 'limits.pdf'))
+
+        for freq, limit in zip(*limits_filt):
+            fig = plot_freq_pvals(int(freq), limit, root_bank_dir)
+            pdf.savefig(fig, bbox_inches='tight', dpi=300)
+            plt.close(fig)
+
+        pdf.close()
 
         # Exclusion plot
         plot_freqs = np.arange(limits_all[0,0]-step/2, limits_all[0,-1]+step, step)
@@ -783,7 +857,7 @@ if __name__ == '__main__':
 
         ax.set_yscale('log')
         ax.set_xlim(limits_all[0,0]-step/2, limits_all[0,-1]+step/2)
-        ax.legend(bbox_to_anchor=(0.5, -0.15), loc='upper center', ncol=2)
+        ax.legend(loc='best', ncol=2)
         ax.grid()
 
         ax.set_xlabel(r'$\nu$ [MHz]', fontsize=18)
