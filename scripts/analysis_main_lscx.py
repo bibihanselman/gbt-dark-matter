@@ -204,10 +204,10 @@ def normalize_weighted_numba(data, a=0.1, b=1, exterior=3, order=5, is_decay=Tru
     ys_copy = ys.copy()
     if not template:
         for i in range(16, len(ys)-16, 16):  # Excise the 4 unstable valley points in each coarse channel 
-            ys[i] = np.nan
-            ys[i+15] = np.nan
-            ys[i+1] = np.nan
-            ys[i+14] = np.nan
+            ys_copy[i] = np.nan
+            ys_copy[i+15] = np.nan
+            ys_copy[i+1] = np.nan
+            ys_copy[i+14] = np.nan
         
     normalized_spectrum = np.zeros(xs.shape[0])
     
@@ -232,13 +232,13 @@ def normalize_weighted_numba(data, a=0.1, b=1, exterior=3, order=5, is_decay=Tru
             normalized_spectrum[i] = 1
             continue
             
-        if np.isnan(ys_copy[i]): # checking if the spectrum was nan BEFORE excising the coarse channel valleys
+        if np.isnan(ys[i]): # checking if the spectrum was nan BEFORE excising the coarse channel valleys
             normalized_spectrum[i] = np.nan
             continue
 
         ind_xs = np.arange(-(window//2), window//2+1).astype(np.float64)
 
-        current_ys = ys[i-window//2:i+window//2+1]
+        current_ys = ys_copy[i-window//2:i+window//2+1]
         idx = np.isfinite(current_ys)
         
         # Unweighted fit
@@ -378,10 +378,8 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
     else:
         path_pre = os.path.join(calibration_bank_dir, 'pre23_median_smoothed.npy')
         path_post = os.path.join(calibration_bank_dir, 'post23_median_smoothed.npy')
-        if os.path.exists(path_pre):
-            sefd_pre = np.load(path_pre)[1]
-        if os.path.exists(path_post):
-            sefd_post = np.load(path_post)[1]
+        sefd_pre = np.load(path_pre)[1] if os.path.exists(path_pre) else None
+        sefd_post = np.load(path_post)[1] if os.path.exists(path_post) else None
 
     for i, data in enumerate(uninj_spectra):
         if bank < 6:
@@ -430,7 +428,7 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
 
     def get_pval(freq):
         idx = np.argmin(np.abs(freq - xs))
-        pval = np.min(pvals_comb[idx-20:idx+20])
+        pval = np.nanmin(pvals_comb[idx-20:idx+20])
         return pval
     
     pvals = np.array(list(map(get_pval, freqs)))
@@ -857,8 +855,12 @@ if __name__ == '__main__':
 
         ax.set_yscale('log')
         ax.set_xlim(limits_all[0,0]-step/2, limits_all[0,-1]+step/2)
-        ax.legend(loc='best', ncol=2)
+        ax.legend(loc='best')
         ax.grid()
+
+        # Shade blanking ranges
+        for blank in blanking_ranges[band_idx]:
+            ax.axvspan(blank[0], blank[1], color='red', alpha=0.3, linewidth=0)
 
         ax.set_xlabel(r'$\nu$ [MHz]', fontsize=18)
         ax.set_ylabel(r'$\lambda$ [s$^{-1}$]' if is_decay else r'$\langle \sigma v \rangle$ [cm$^3$s$^{-1}$]', fontsize=18)
