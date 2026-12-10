@@ -32,6 +32,7 @@ from scipy.integrate import quad
 from matplotlib.backends.backend_pdf import PdfPages
 
 from whack_a_mole import WhackAMole
+from exclusion_master_lscx import exclusion_plot
 
 c = 299792
 v_virial = 250 # km/s
@@ -402,7 +403,8 @@ def calculate_pvals(iter, freqs, signal_sizes, b=1, exterior=3, bank=0, **kwargs
     inj_norm_spectra = normalize_all_spectra(inj_spectra, b=b, exterior=exterior, is_decay=is_decay)
 
     # Quality cut
-    inj_norm_spectra = quality_cut(xs, inj_norm_spectra)
+    if do_quality_cut:
+        inj_norm_spectra = quality_cut(xs, inj_norm_spectra)
 
     # Blanking ranges
     inj_norm_spectra = np.where(condition, np.nan, inj_norm_spectra)
@@ -576,6 +578,7 @@ if __name__ == '__main__':
     info_path = config['info_path']
     data_dir = config['data_dir']
     analysis_dir = config['analysis_dir']
+    limit_plot_dir = config['limit_plot_dir']
     state_dir = config['population_dir']
     calibration_dir = config['calibration_dir']
     whack_dir = config['whack_save_dir']
@@ -583,8 +586,14 @@ if __name__ == '__main__':
     ref_signal_size = float(config.get('ref_signal_size', 1e-2))
     case = config.get('case', 'decay')
     is_decay = case == 'decay'
+    do_quality_cut = True
+
+    analysis_name = analysis_dir.split('/')[-2]
+    print(analysis_name)
 
     root_dir = os.path.join(analysis_dir, case)
+
+    os.makedirs(limit_plot_dir, exist_ok=True)
 
     info = pd.read_csv(info_path, sep='\t')
 
@@ -637,13 +646,17 @@ if __name__ == '__main__':
         freq_diff = xs[1] - xs[0]
 
         # Optimized states
-        state_int_all = np.load(os.path.join(state_dir, case, str(bank), 'intensity/best_state.npy'))
-        state_dopp_all = np.load(os.path.join(state_dir, case, str(bank), 'doppler/best_state.npy'))
-        # Exclude the spectra appearing in neither state, and prepare states/masks for asymmetry formation
-        state_mask = (state_int_all == 1) | (state_dopp_all == 1)
-        bank_info = bank_info[state_mask]
+        # state_int_all = np.load(os.path.join(state_dir, case, str(bank), 'intensity/best_state.npy'))
+        # state_dopp_all = np.load(os.path.join(state_dir, case, str(bank), 'doppler/best_state.npy'))
+        # # Exclude the spectra appearing in neither state, and prepare states/masks for asymmetry formation
+        # state_mask = (state_int_all == 1) | (state_dopp_all == 1)
+        # bank_info = bank_info[state_mask]
+        # targs = bank_info['time'].apply(lambda l: l + '.npy').tolist()
+        # state_int, state_dopp = state_int_all[state_mask], state_dopp_all[state_mask]
+        # No state mask
+        state_int = np.load(os.path.join(state_dir, case, str(bank), 'intensity/best_state.npy'))
+        state_dopp = np.load(os.path.join(state_dir, case, str(bank), 'doppler/best_state.npy'))
         targs = bank_info['time'].apply(lambda l: l + '.npy').tolist()
-        state_int, state_dopp = state_int_all[state_mask], state_dopp_all[state_mask]
         int_mask = (bank_info['phi'] < 90).to_numpy()
         dopp_mask = (bank_info['theta'] < 90).to_numpy()
         time_mask = bank_info['epoch'].apply(lambda x: int(x[4:6]) < 23).to_numpy() if bank >= 6 else None
@@ -674,8 +687,9 @@ if __name__ == '__main__':
                 uninj_norm_spectra = normalize_all_spectra(uninj_spectra, progress=progress, b=1, exterior=3, is_decay=is_decay)
             
             # Quality cut
-            with ProgressBar(total=len(targs)) as progress:
-                uninj_norm_spectra = quality_cut(xs, uninj_norm_spectra, progress=progress)            
+            if do_quality_cut:
+                with ProgressBar(total=len(targs)) as progress:
+                    uninj_norm_spectra = quality_cut(xs, uninj_norm_spectra, progress=progress)            
             
             # Blanking ranges
             uninj_norm_spectra = np.where(condition, np.nan, uninj_norm_spectra)
@@ -834,7 +848,7 @@ if __name__ == '__main__':
 
         limits_filt = limits_all[:, ~cond]
         
-        pdf = PdfPages(os.path.join(root_bank_dir, 'limits.pdf'))
+        pdf = PdfPages(os.path.join(limit_plot_dir, f'bank_{bank}_limits.pdf'))
 
         for freq, limit in zip(*limits_filt):
             fig = plot_freq_pvals(int(freq), limit, root_bank_dir)
@@ -865,6 +879,10 @@ if __name__ == '__main__':
         ax.set_xlabel(r'$\nu$ [MHz]', fontsize=18)
         ax.set_ylabel(r'$\lambda$ [s$^{-1}$]' if is_decay else r'$\langle \sigma v \rangle$ [cm$^3$s$^{-1}$]', fontsize=18)
         fig.savefig(os.path.join(root_bank_dir, 'plots', 'exclusion.png'), dpi=300, bbox_inches='tight')    
+
+    # Master exclusion plot
+    fig = exclusion_plot(analysis_name, case)
+    fig.savefig(f'/home/bhanselman/bhanselman/images/{analysis_name}_{case}_exclusion_master.png', bbox_inches='tight', dpi=500)
 
     t = datetime.timedelta(seconds=time.perf_counter() - start_time)
     print(f'Study complete in {t}')

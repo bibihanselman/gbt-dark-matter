@@ -9,17 +9,13 @@ import matplotlib.pyplot as plt
 import math
 import os
 import pandas as pd
-import itertools
-import matplotlib as mpl
 from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 from matplotlib.backends.backend_pdf import PdfPages
 from astropy.visualization import ZScaleInterval
 from scipy.signal import find_peaks
-from scipy.interpolate import interp1d, make_interp_spline
 from scipy.stats import combine_pvalues
-from copy import deepcopy
 
 def _get_nan_slice_endpoints(arr):
     nan_mask = np.isnan(arr)
