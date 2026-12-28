@@ -157,6 +157,7 @@ def inject_calibrated(
 
 ##### NORMALIZATION #####
 
+# Adapted from: https://gist.github.com/kadereub/9eae9cff356bb62cdbd672931e8e5ec4
 @njit
 def _coeff_mat(x, deg):
     mat_ = np.zeros(shape=(x.shape[0],deg + 1))
